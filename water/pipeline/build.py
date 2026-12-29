@@ -5,15 +5,13 @@ private wells, names of residents. Nothing below municipality level is written.
 """
 import argparse
 import csv
+import hashlib
 import io
 import json
 from collections import Counter, defaultdict
-from datetime import date
 from multiprocessing import Pool
 from pathlib import Path
 import re
-from statistics import median
-import unicodedata
 import zipfile
 
 ROOT = Path(__file__).parent.parent
@@ -26,17 +24,22 @@ PARAMETERS = {
     "Escherichia coli": "ecoli", "Coliformes totais": "coliforms", "Cloro residual livre (mg/L)": "chlorine",
     "Turbidez (uT)": "turbidity", "Fluoreto (mg/L)": "fluoride",
 }
-KEYS = tuple(PARAMETERS.values())
+# chlorineHigh is a second look at the same chlorine results: above the maximum of 5 mg/L.
+KEYS = (*PARAMETERS.values(), "chlorineHigh")
+CHLORINE_MAX = 5
+# Water trucks must carry more chlorine than a pipe.
+CHLORINE_MIN = {"truck": 0.5}
+# Collection points before the water leaves the treatment, whatever the kind of supply.
+NOT_YET_DELIVERED = ("Pós-filtração/pré-desinfecção", "Água pós-filtração/pré-desinfecção", "Saída de tratamento/pós-desinfecção")
 # A low free chlorine is acceptable when the same sample has enough of another disinfectant.
 OTHER_DISINFECTANT = {"Cloro residual combinado (mg/L)": 2.0, "Dióxido de Cloro (mg/L)": 0.2}
 # Anything above is a typing error such as 999 or a lost decimal comma, not a measurement.
 PLAUSIBLE = {"chlorine": 20, "turbidity": 1000, "fluoride": 10}
-FOLLOW_UP_DAYS = 60
 
 
-def group(supply, origin):
-    """Where a person would drink this water, or None for water nobody drinks yet."""
-    if origin.startswith(("PONTO DE CAPTAÇÃO", "ESTAÇÃO DE TRATAMENTO")):
+def group(supply, origin, point=""):
+    """Where a person would drink this water, or None for water still at the source or the treatment."""
+    if origin.startswith(("PONTO DE CAPTAÇÃO", "ESTAÇÃO DE TRATAMENTO")) or point in NOT_YET_DELIVERED:
         return None
     if supply == "SAA":
         return "building" if origin.startswith("INTRA") else "network"
@@ -50,13 +53,14 @@ def town_code(code):
 
 def number(text):
     """A written measurement, or None."""
-    return float(text.replace(",", ".")) if re.fullmatch(r"\d+(,\d+)?", text) else None
+    return float(text.replace(",", ".")) if re.fullmatch(r"\d+([,.]\d*)?|[,.]\d+", text) else None
 
 
-def failed(key, text, limit=""):
+def failed(key, text, limit="", least=0.2):
     """True when the result breaks the standard, None when it cannot be judged.
 
     limit is the detection or quantification limit that goes with MENOR_LD and MENOR_LQ.
+    least is the minimum of free chlorine for this kind of supply.
     """
     if key in ("ecoli", "coliforms"):
         if text not in ("PRESENTE", "AUSENTE"):
@@ -66,18 +70,12 @@ def failed(key, text, limit=""):
         # "Below 2.0 mg/L" does not show that chlorine was below 0.2, nor "below 10 uT" that turbidity met the standard.
         most = number(limit)
         if key == "chlorine":
-            return True if most is not None and most <= 0.2 else None
+            return True if most is not None and most <= least else None
         return None if most is not None and most > {"turbidity": 5, "fluoride": 1.5}[key] else False
     value = number(text)
     if value is None or value > PLAUSIBLE[key]:
         return None
-    return {"chlorine": value < 0.2, "turbidity": value > 5, "fluoride": value > 1.5}[key]
-
-
-def place(*parts):
-    """One spelling for a free-text address, so that two visits to it can be matched."""
-    text = unicodedata.normalize("NFD", " ".join(parts))
-    return re.sub(r"[^a-z0-9]+", " ", "".join(c for c in text if not unicodedata.combining(c)).lower()).strip()
+    return {"chlorine": value < least, "turbidity": value > 5, "fluoride": value > 1.5}[key]
 
 
 def rows(path):
@@ -97,17 +95,17 @@ def surveillance(lines):
     at = next(lines)
     counts = defaultdict(lambda: [0, 0])
     months, reasons, skipped, dates = defaultdict(lambda: [0, 0]), Counter(), Counter(), {}
-    spared, low, points = set(), [], defaultdict(list)
+    spared, low = set(), []
     columns = [at[c] for c in ("PARAMETRO", "TP_ABASTECIMENTO", "TP_PROCEDENCIA_COLETA", "CO_MUNICIPIO_IBGE", "DT_COLETA",
-                               "RESULTADO", "NU_AMOSTRA", "HR_COLETA", "NU_SOLUCAO_ABASTECIMENTO", "NO_AREA", "DS_LOCAL", "TP_MOTIVO_COLETA", "LD", "LQ")]
+                               "RESULTADO", "NU_AMOSTRA", "HR_COLETA", "NU_SOLUCAO_ABASTECIMENTO", "TP_PONTO_COLETA", "TP_MOTIVO_COLETA", "LD", "LQ")]
     for row in lines:
-        what, supply, origin, code, day, result, sample, hour, system, area, address, reason, ld, lq = (row[i] for i in columns)
+        what, supply, origin, code, day, result, sample, hour, system, point, reason, ld, lq = (row[i] for i in columns)
         key = PARAMETERS.get(what)
         if key is None and what not in OTHER_DISINFECTANT:
             continue
-        where = group(supply, origin)
+        where = group(supply, origin, point)
         if where is None:
-            skipped["not drinking water, " + (key or "other")] += 1
+            skipped["at the source or treatment, " + (key or "other")] += 1
             continue
         town, day, result = town_code(code), day[:10].replace("/", "-"), result.strip().upper()
         identity = (code, sample, day, hour, system)
@@ -116,14 +114,18 @@ def surveillance(lines):
             if value is not None and value >= OTHER_DISINFECTANT[what]:
                 spared.add(identity)
             continue
-        bad = failed(key, result, ld if result == "MENOR_LD" else lq)
+        bad = failed(key, result, ld if result == "MENOR_LD" else lq, CHLORINE_MIN.get(where, 0.2))
         if bad is None:
             skipped["unreadable " + key] += 1
             continue
         cell = counts[town, where, key]
         cell[0] += 1
         cell[1] += bad
-        if key == "chlorine" and bad:
+        if key == "chlorine":
+            cell = counts[town, where, "chlorineHigh"]
+            cell[0] += 1
+            cell[1] += (number(result) or 0) > CHLORINE_MAX
+        if key == "chlorine" and bad and where != "truck":
             low.append((identity, town, where))
         if key == "ecoli":
             reasons[reason] += 1
@@ -132,16 +134,11 @@ def surveillance(lines):
             month[1] += bad
             seen = dates.get(town, (None, None))
             dates[town] = (max(seen[0] or day, day), max(seen[1] or day, day) if bad else seen[1])
-            spot = place(address)
-            if len(spot) > 5:
-                points[code, system, place(area), spot].append((day, bad, where))
-            else:
-                skipped["no address for follow-up"] += 1
     for identity, town, where in low:
         if identity in spared:
             counts[town, where, "chlorine"][1] -= 1
             skipped["low free chlorine, other disinfectant present"] += 1
-    return {"counts": dict(counts), "months": dict(months), "dates": dates, "reasons": reasons, "skipped": skipped, "points": dict(points)}
+    return {"counts": dict(counts), "months": dict(months), "dates": dates, "reasons": reasons, "skipped": skipped}
 
 
 def company(lines):
@@ -157,38 +154,25 @@ def company(lines):
         if slot is None:
             continue
         where = {"SAA": "network", "SAC": "shared"}[supply]
-        amount = float(value.replace(",", "."))
-        totals[town_code(code), where][slot] += int(amount)
+        # A few entries hold a fraction of a sample. Only whole samples count.
+        amount = int(float(value.replace(",", ".")))
+        totals[town_code(code), where][slot] += amount
         if slot == 0 and amount:
             reported[town_code(code), where].add(int(month))
     return {k: [*v, len(reported[k])] for k, v in totals.items()}
-
-
-def follow_up(points, end):
-    """What happened after each failed sample: days to the next one at the same address."""
-    found = defaultdict(lambda: Counter())
-    waits = defaultdict(list)
-    for (code, *_), visits in points.items():
-        visits.sort()
-        for day, bad, where in visits:
-            if not bad or (date.fromisoformat(end) - date.fromisoformat(day)).days <= FOLLOW_UP_DAYS:
-                continue
-            later = [v for v in visits if v[0] > day]
-            result = found[town_code(code), where]
-            result["failed"] += 1
-            if later:
-                days = (date.fromisoformat(later[0][0]) - date.fromisoformat(day)).days
-                waits[where].append(days)
-                result["within"] += days <= FOLLOW_UP_DAYS
-                result["ever"] += 1
-                result["again"] += later[0][1]
-    return found, waits
 
 
 def read_year(job):
     kind, year = job
     path = RAW / f"{'vigilancia' if kind == 'health' else 'controle'}_{year}.zip"
     return job, (surveillance if kind == "health" else company)(rows(path))
+
+
+def fingerprint(path):
+    """Ties the output to one edition of a file that the ministry replaces."""
+    with zipfile.ZipFile(path) as archive, open(path, "rb") as raw:
+        made = "-".join(f"{part:02d}" for part in archive.infolist()[0].date_time[:3])
+        return {"made": made, "sha256": hashlib.file_digest(raw, "sha256").hexdigest()}
 
 
 def state(town):
@@ -203,11 +187,6 @@ def assemble(health, companies, official):
     if used - codes:
         raise ValueError(f"codes missing from the IBGE list: {sorted(used - codes)[:5]}")
     end = max(day for y in health.values() for day, _ in y["dates"].values())
-    points = defaultdict(list)
-    for y in health.values():
-        for key, visits in y["points"].items():
-            points[key] += visits
-    after, waits = follow_up(points, end)
     months = defaultdict(dict)
     for _, y in sorted(health.items()):
         for (town, month), cell in sorted(y["months"].items()):
@@ -229,9 +208,8 @@ def assemble(health, companies, official):
             "months": months.get(code, {}),
             "company": {str(year): {g: y[code, g] for g in ("network", "shared") if (code, g) in y}
                         for year, y in sorted(companies.items()) if (code, "network") in y or (code, "shared") in y},
-            "followUp": {g: [after[code, g][k] for k in ("failed", "within", "ever", "again")] for g in GROUPS if (code, g) in after},
         })
-    return sorted(records, key=lambda r: (r["uf"], r["name"])), end, waits
+    return sorted(records, key=lambda r: (r["uf"], r["name"])), end
 
 
 def country(records):
@@ -259,14 +237,19 @@ def main():
         for (kind, year), result in pool.imap_unordered(read_year, jobs):
             (health if kind == "health" else companies)[year] = result
             print("read", kind, year, flush=True)
-    records, end, waits = assemble(health, companies, json.loads((RAW / "ibge.json").read_text(encoding="utf-8")))
+    records, end = assemble(health, companies, json.loads((RAW / "ibge.json").read_text(encoding="utf-8")))
     skipped = sum((y["skipped"] for y in health.values()), Counter())
     recent = [str(y) for y in years][-3:]
     meta = {
         "source": "https://dadosabertos.saude.gov.br/dataset/sisagua-vigilancia-parametros-basicos", "license": "CC BY",
-        "groups": GROUPS, "through": end, "recentYears": recent, "brazil": country(records),
+        "suppliersSource": "https://dadosabertos.saude.gov.br/dataset/sisagua-controle-mensal-parametros-basicos",
+        "townsSource": "https://servicodados.ibge.gov.br/api/v1/localidades/municipios",
+        "files": {p.name: fingerprint(p) for p in sorted(RAW.glob("*.zip")) if re.fullmatch(r"(vigilancia|controle)_(\d{4})\.zip", p.name) and int(p.name[-8:-4]) in years
+                  and (p.name[0] == "v" or int(p.name[-8:-4]) >= FIRST_COMPANY_YEAR)},
+        "columns": {"cell": ["samples", "failed"], "company": ["samples", "failed", "months reported"],
+                    "towns": ["IBGE code", "name", "state", "last E. coli sample", "last with E. coli", "samples in recentYears", "failed in recentYears"]},
+        "groups": GROUPS, "years": list(years), "through": end, "recentYears": recent, "brazil": country(records),
         "companyBrazil": {str(y): {g: [sum(v[i] for (_, w), v in t.items() if w == g) for i in (0, 1)] for g in ("network", "shared")} for y, t in sorted(companies.items())},
-        "followUpBrazil": {g: [*(sum(r["followUp"].get(g, [0] * 4)[i] for r in records) for i in range(4)), median(waits[g]) if waits[g] else None] for g in GROUPS},
         "reasons": {str(y): h["reasons"] for y, h in sorted(health.items())}, "leftOut": skipped,
         "towns": [[r["id"], r["name"], r["uf"], r["last"], r["lastBad"],
                    *(sum(c[i] for y in recent for c in r["years"].get(y, {}).get("ecoli", [])) for i in (0, 1))] for r in records],

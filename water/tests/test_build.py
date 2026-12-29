@@ -4,11 +4,11 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "pipeline"))
-from build import assemble, company, failed, follow_up, group, place, surveillance, town_code
+from build import assemble, company, failed, group, number, surveillance, town_code
 
 BASE = {"PARAMETRO": "Escherichia coli", "TP_ABASTECIMENTO": "SAA", "TP_PROCEDENCIA_COLETA": "SISTEMA DE DISTRIBUIÇÃO",
         "CO_MUNICIPIO_IBGE": "350010", "DT_COLETA": "2026/03/05 00:00:00.000000000", "RESULTADO": "AUSENTE", "NU_AMOSTRA": "1",
-        "HR_COLETA": "08:00", "NU_SOLUCAO_ABASTECIMENTO": "S1", "NO_AREA": "CENTRO", "DS_LOCAL": "SITIO FULANO DE TAL",
+        "HR_COLETA": "08:00", "NU_SOLUCAO_ABASTECIMENTO": "S1", "TP_PONTO_COLETA": "", "NO_AREA": "CENTRO", "DS_LOCAL": "SITIO FULANO DE TAL",
         "TP_MOTIVO_COLETA": "Rotina", "LD": "", "LQ": ""}
 
 
@@ -46,8 +46,13 @@ class Rules(unittest.TestCase):
     def test_federal_district_is_one_town(self):
         self.assertEqual(town_code("530180"), "530010")
 
-    def test_same_address_written_two_ways(self):
-        self.assertEqual(place("Rua São João, 10"), place("RUA SAO JOAO  10"))
+    def test_numbers(self):
+        self.assertEqual([number(v) for v in ("0,5", "0.5", "0,", ",3", "7", "", ",", "<1")], [0.5, 0.5, 0, 0.3, 7, None, None, None])
+
+    def test_water_that_has_not_left_the_treatment(self):
+        self.assertIsNone(group("SAC", "SOLUÇÃO ALTERNATIVA", "Pós-filtração/pré-desinfecção"))
+        self.assertIsNone(group("SAC", "SOLUÇÃO ALTERNATIVA", "Saída de tratamento/pós-desinfecção"))
+        self.assertEqual(group("SAC", "SOLUÇÃO ALTERNATIVA", "Chafariz"), "shared")
 
 
 class Counting(unittest.TestCase):
@@ -69,13 +74,15 @@ class Counting(unittest.TestCase):
         self.assertEqual(read(low, other)["counts"]["350010", "network", "chlorine"], [1, 0])
         self.assertEqual(read(low, other | {"NU_AMOSTRA": "2"})["counts"]["350010", "network", "chlorine"], [1, 1])
 
-    def test_follow_up(self):
-        spot = ("350010", "S1", "centro", "rua a 10")
-        visits = [("2026-01-01", True, "network"), ("2026-01-31", True, "network"), ("2026-06-01", False, "network"), ("2026-11-30", True, "network")]
-        found, waits = follow_up({spot: visits}, "2026-12-15")
-        # The November failure is too recent to judge.
-        self.assertEqual(dict(found["350010", "network"]), {"failed": 2, "within": 1, "ever": 2, "again": 1})
-        self.assertEqual(waits["network"], [30, 121])
+    def test_trucks_need_more_chlorine_and_have_no_exemption(self):
+        truck = {"TP_ABASTECIMENTO": "CARRO-PIPA", "TP_PROCEDENCIA_COLETA": "CARRO-PIPA"}
+        low = truck | {"PARAMETRO": "Cloro residual livre (mg/L)", "RESULTADO": "0,4"}
+        other = truck | {"PARAMETRO": "Cloro residual combinado (mg/L)", "RESULTADO": "2,5"}
+        self.assertEqual(read(low, other)["counts"]["350010", "truck", "chlorine"], [1, 1])
+
+    def test_high_chlorine_is_counted_apart(self):
+        counts = read({"PARAMETRO": "Cloro residual livre (mg/L)", "RESULTADO": "5,5"})["counts"]
+        self.assertEqual((counts["350010", "network", "chlorine"], counts["350010", "network", "chlorineHigh"]), ([1, 0], [1, 1]))
 
     def test_company_totals(self):
         names = ("Parâmetro", "Tipo da Forma de Abastecimento", "Ponto de Monitoramento", "Código IBGE", "Campo", "Valor", "Mês de referência")
@@ -88,7 +95,7 @@ class Counting(unittest.TestCase):
 
 class Output(unittest.TestCase):
     def test_silent_towns_stay_and_addresses_do_not(self):
-        records, _, _ = assemble({2026: read({"RESULTADO": "PRESENTE"})}, {}, official((3500105, "Adamantina", "SP"), (2100055, "Açailândia", "MA")))
+        records, _ = assemble({2026: read({"RESULTADO": "PRESENTE"})}, {}, official((3500105, "Adamantina", "SP"), (2100055, "Açailândia", "MA")))
         silent = next(r for r in records if r["uf"] == "MA")
         self.assertEqual((silent["last"], silent["years"]), (None, {}))
         self.assertNotIn("fulano", json.dumps(records).lower())

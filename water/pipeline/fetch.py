@@ -18,6 +18,9 @@ def fetch(url, path, refresh=False):
     with urllib.request.urlopen(request, timeout=600) as answer, open(part, "wb") as out:
         while block := answer.read(1 << 20):
             out.write(block)
+        expected = answer.headers.get("Content-Length")
+    if expected and part.stat().st_size != int(expected):
+        raise OSError(f"{url}: got {part.stat().st_size} of {expected} bytes")
     part.replace(path)
 
 
