@@ -1,30 +1,26 @@
-from collections import defaultdict
 import json
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "pipeline"))
-from build import Town, group, low_chlorine, report, tally, town_code
+from build import assemble, company, failed, follow_up, group, place, surveillance, town_code
+
+BASE = {"PARAMETRO": "Escherichia coli", "TP_ABASTECIMENTO": "SAA", "TP_PROCEDENCIA_COLETA": "SISTEMA DE DISTRIBUIÇÃO",
+        "CO_MUNICIPIO_IBGE": "350010", "DT_COLETA": "2026/03/05 00:00:00.000000000", "RESULTADO": "AUSENTE", "NU_AMOSTRA": "1",
+        "HR_COLETA": "08:00", "NU_SOLUCAO_ABASTECIMENTO": "S1", "NO_AREA": "CENTRO", "DS_LOCAL": "SITIO FULANO DE TAL",
+        "TP_MOTIVO_COLETA": "Rotina", "LD": "", "LQ": ""}
 
 
-def row(**change):
-    base = {"PARAMETRO": "Escherichia coli", "TP_ABASTECIMENTO": "SAA", "TP_PROCEDENCIA_COLETA": "SISTEMA DE DISTRIBUIÇÃO",
-            "CO_MUNICIPIO_IBGE": "350010", "DT_COLETA": "2026/03/05 00:00:00.000000000", "RESULTADO": "AUSENTE",
-            "DS_LOCAL": "SITIO FULANO DE TAL", "NO_LOCAL": "CASA DE FULANO"}
-    return base | change
+def read(*changes):
+    return surveillance(iter([{k: i for i, k in enumerate(BASE)}, *([*(BASE | c).values()] for c in changes)]))
 
 
-def place(code, name, uf):
-    return {"id": code, "nome": name, "microrregiao": {"mesorregiao": {"UF": {"sigla": uf}}}}
+def official(*towns):
+    return [{"id": c, "nome": n, "microrregiao": {"mesorregiao": {"UF": {"sigla": uf}}}} for c, n, uf in towns]
 
 
-class Build(unittest.TestCase):
-    def run_rows(self, *rows):
-        towns, skipped = defaultdict(Town), defaultdict(int)
-        tally(rows, towns, skipped)
-        return towns, skipped
-
+class Rules(unittest.TestCase):
     def test_groups(self):
         self.assertEqual(group("SAA", "SISTEMA DE DISTRIBUIÇÃO"), "network")
         self.assertEqual(group("SAA", "INTRA-DOMICILIAR / INTRA-PREDIAL"), "building")
@@ -32,38 +28,74 @@ class Build(unittest.TestCase):
         self.assertIsNone(group("SAA", "PONTO DE CAPTAÇÃO(ÁGUA SUPERFICIAL OU SUBTERRÂNEA)"))
         self.assertIsNone(group("SAC", "ESTAÇÃO DE TRATAMENTO DE ÁGUA"))
 
-    def test_raw_water_never_counts_as_a_failure(self):
-        towns, skipped = self.run_rows(row(TP_PROCEDENCIA_COLETA="PONTO DE CAPTAÇÃO(X)", RESULTADO="PRESENTE"))
-        self.assertFalse(towns)
-        self.assertEqual(sum(skipped.values()), 1)
-
-    def test_counts_and_dates(self):
-        towns, _ = self.run_rows(row(), row(RESULTADO="PRESENTE", DT_COLETA="2026/01/02 00:00"), row(PARAMETRO="pH", RESULTADO="7"))
-        town = towns["350010"]
-        self.assertEqual(town.years["2026"]["network"], [2, 1])
-        self.assertEqual((town.last, town.last_bad), ("2026-03-05", "2026-01-02"))
-
-    def test_unexpected_result_stops(self):
-        with self.assertRaises(ValueError):
-            self.run_rows(row(RESULTADO="TALVEZ"))
-
     def test_chlorine(self):
-        self.assertEqual([low_chlorine(v) for v in ("0,19", "0,2", "MENOR_LQ", "", "1.5")], [True, False, True, None, None])
+        for text, limit, expected in [("0,19", "", True), ("0,2", "", False), ("5,5", "", False), ("999", "", None), ("", "", None),
+                                      ("MENOR_LQ", "0,1", True), ("MENOR_LD", "2,0", None), ("MENOR_LD", "", None)]:
+            self.assertIs(failed("chlorine", text, limit), expected, (text, limit))
+
+    def test_other_limits(self):
+        self.assertEqual([failed("turbidity", v) for v in ("5,0", "5,1", "MENOR_LQ")], [False, True, False])
+        self.assertEqual([failed("fluoride", v) for v in ("1,5", "1,6", "70")], [False, True, None])
+        self.assertIsNone(failed("turbidity", "MENOR_LQ", "10"))
+        self.assertIs(failed("turbidity", "MENOR_LQ", "0,5"), False)
+
+    def test_unexpected_ecoli_result_stops(self):
+        with self.assertRaises(ValueError):
+            read({"RESULTADO": "TALVEZ"})
 
     def test_federal_district_is_one_town(self):
         self.assertEqual(town_code("530180"), "530010")
 
+    def test_same_address_written_two_ways(self):
+        self.assertEqual(place("Rua São João, 10"), place("RUA SAO JOAO  10"))
+
+
+class Counting(unittest.TestCase):
+    def test_raw_water_never_counts(self):
+        year = read({"TP_PROCEDENCIA_COLETA": "PONTO DE CAPTAÇÃO(X)", "RESULTADO": "PRESENTE"})
+        self.assertFalse(year["counts"])
+        self.assertEqual(sum(year["skipped"].values()), 1)
+
+    def test_counts_months_and_dates(self):
+        year = read({}, {"RESULTADO": "PRESENTE", "DT_COLETA": "2026/01/02 00:00"}, {"PARAMETRO": "pH", "RESULTADO": "7"})
+        self.assertEqual(year["counts"], {("350010", "network", "ecoli"): [2, 1]})
+        self.assertEqual(year["months"], {("350010", "2026-03"): [1, 0], ("350010", "2026-01"): [1, 1]})
+        self.assertEqual(year["dates"]["350010"], ("2026-03-05", "2026-01-02"))
+
+    def test_low_chlorine_is_fine_with_another_disinfectant(self):
+        low = {"PARAMETRO": "Cloro residual livre (mg/L)", "RESULTADO": "0,1"}
+        other = {"PARAMETRO": "Cloro residual combinado (mg/L)", "RESULTADO": "2,5"}
+        self.assertEqual(read(low)["counts"]["350010", "network", "chlorine"], [1, 1])
+        self.assertEqual(read(low, other)["counts"]["350010", "network", "chlorine"], [1, 0])
+        self.assertEqual(read(low, other | {"NU_AMOSTRA": "2"})["counts"]["350010", "network", "chlorine"], [1, 1])
+
+    def test_follow_up(self):
+        spot = ("350010", "S1", "centro", "rua a 10")
+        visits = [("2026-01-01", True, "network"), ("2026-01-31", True, "network"), ("2026-06-01", False, "network"), ("2026-11-30", True, "network")]
+        found, waits = follow_up({spot: visits}, "2026-12-15")
+        # The November failure is too recent to judge.
+        self.assertEqual(dict(found["350010", "network"]), {"failed": 2, "within": 1, "ever": 2, "again": 1})
+        self.assertEqual(waits["network"], [30, 121])
+
+    def test_company_totals(self):
+        names = ("Parâmetro", "Tipo da Forma de Abastecimento", "Ponto de Monitoramento", "Código IBGE", "Campo", "Valor", "Mês de referência")
+        line = lambda field, value, point="SISTEMA DE DISTRIBUIÇÃO": ["Escherichia coli", "SAA", point, "350010", field, value, "3"]
+        result = company(iter([{n: i for i, n in enumerate(names)}, line("Número de amostras analisadas", "10"),
+                               line("N de amostras com presença para Escherichia coli", "1"), line("N de amostras com ausência para Escherichia coli", "9"),
+                               line("Número de amostras analisadas", "50", "SAÍDA DO TRATAMENTO")]))
+        self.assertEqual(result, {("350010", "network"): [10, 1, 1]})
+
+
+class Output(unittest.TestCase):
     def test_silent_towns_stay_and_addresses_do_not(self):
-        towns, _ = self.run_rows(row(RESULTADO="PRESENTE"))
-        records = report(towns, [place(3500105, "Adamantina", "SP"), place(2100055, "Açailândia", "MA")], [2026])
+        records, _, _ = assemble({2026: read({"RESULTADO": "PRESENTE"})}, {}, official((3500105, "Adamantina", "SP"), (2100055, "Açailândia", "MA")))
         silent = next(r for r in records if r["uf"] == "MA")
-        self.assertEqual((silent["last"], silent["ecoli"]), (None, {}))
-        self.assertNotIn("FULANO", json.dumps(records))
+        self.assertEqual((silent["last"], silent["years"]), (None, {}))
+        self.assertNotIn("fulano", json.dumps(records).lower())
 
     def test_unknown_code_stops(self):
-        towns, _ = self.run_rows(row(CO_MUNICIPIO_IBGE="999999"))
         with self.assertRaises(ValueError):
-            report(towns, [place(3500105, "Adamantina", "SP")], [2026])
+            assemble({2026: read({"CO_MUNICIPIO_IBGE": "999999"})}, {}, official((3500105, "Adamantina", "SP")))
 
 
 if __name__ == "__main__":
